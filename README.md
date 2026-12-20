@@ -116,7 +116,12 @@ chaincheck scan postgres \
 That is what makes `reordered` and `walk_breaks` meaningful: they describe what
 that verifier will see.
 
-Flags and the file name may come in any order. Other flags: `--chain` to separate chains by tenant or session, `--id` to name
+Flags and the file name may come in any order. Other flags: `--chain` to separate chains by tenant or session
+(for SQLite and Postgres it takes several columns separated by commas, for
+logs where a chain is identified by more than one, such as an organisation and
+a project), `--skip-unhashed` to leave out database rows whose hash is NULL
+and report how many (logs that predate their own chaining have these; without
+the flag such a row stops the scan), `--id` to name
 entries in the report, `--genesis VALUE` for a project-specific "first entry"
 marker (NULL, empty, all zeros and `genesis` are recognised already), `--json`
 for the full report.

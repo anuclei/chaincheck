@@ -82,7 +82,7 @@ func TestReadSQLiteIsReadOnlyAndHandlesBlobs(t *testing.T) {
 	db.Close()
 
 	spec := SQLSpec{Table: "audit", Hash: "h", Prev: "p", OrderBy: "id", Chain: "tenant", ID: "id"}
-	rows, err := ReadSQLite(context.Background(), path, spec)
+	rows, _, err := ReadSQLite(context.Background(), path, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestSQLiteReadOnlyDSNEscapesPath(t *testing.T) {
 		if err := os.Rename(filepath.Join(dir, "seed.db"), path); err != nil {
 			t.Fatal(err)
 		}
-		rows, err := ReadSQLite(context.Background(), path, SQLSpec{Table: "audit", Hash: "hash", Prev: "prev_hash", OrderBy: "id"})
+		rows, _, err := ReadSQLite(context.Background(), path, SQLSpec{Table: "audit", Hash: "hash", Prev: "prev_hash", OrderBy: "id"})
 		if err != nil || len(rows) != 1 {
 			t.Fatalf("%s: rows=%v err=%v", name, rows, err)
 		}
@@ -186,5 +186,43 @@ func TestSQLiteReadOnlyDSNEscapesPath(t *testing.T) {
 		if len(entries) != 1 {
 			t.Fatalf("%s: opening created extra files: %v", name, entries)
 		}
+	}
+}
+
+// A chain can be identified by more than one column, and a log can hold rows
+// from before it was chained at all.
+func TestReadSQLiteMultiColumnChainAndUnhashedRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`create table audit (id integer primary key, org text, project text, h text, p text);
+		insert into audit (org, project, h, p) values
+		  ('o1', 'p1', null, null),
+		  ('o1', 'p1', 'a', null),
+		  ('o1', null, 'x', null),
+		  ('o1', 'p1', 'b', 'a');`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	spec := SQLSpec{Table: "audit", Hash: "h", Prev: "p", OrderBy: "id", Chain: "org, project"}
+	if _, _, err := ReadSQLite(context.Background(), path, spec); err == nil {
+		t.Fatal("a NULL hash must be refused unless SkipUnhashed is set")
+	}
+	spec.SkipUnhashed = true
+	rows, unhashed, err := ReadSQLite(context.Background(), path, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unhashed != 1 || len(rows) != 3 {
+		t.Fatalf("want 3 rows and 1 unhashed, got %d and %d", len(rows), unhashed)
+	}
+	if rows[0].Chain != "o1 / p1" || rows[1].Chain != "o1 / (null)" || rows[2].Chain != "o1 / p1" {
+		t.Fatalf("unexpected chain names: %q %q %q", rows[0].Chain, rows[1].Chain, rows[2].Chain)
+	}
+	bad := SQLSpec{Table: "audit", Hash: "h", Prev: "p", OrderBy: "id", Chain: "org, project; drop"}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("a bad chain column must be rejected")
 	}
 }

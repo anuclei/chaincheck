@@ -32,7 +32,11 @@ Scan flags (both commands):
   --prev NAME           field or column holding the predecessor's hash
   --line-hash sha256    jsonl only: entries store no hash of their own; an
                         entry's hash is the SHA-256 of its line
-  --chain NAME          field or column that separates chains (tenant, session)
+  --chain NAME          field or column that separates chains (tenant, session);
+                        for sqlite and postgres, several columns separated
+                        by commas
+  --skip-unhashed       sqlite, postgres: leave out rows whose hash is NULL
+                        and report how many, instead of refusing them
   --id NAME             field or column to identify entries in the report
   --table NAME          table to read (sqlite, postgres)
   --order-by COLS       order the project's own verifier reads the table in,
@@ -81,6 +85,7 @@ type target struct {
 	genesis                                    multi
 	verifierCount, maxChains                   int
 	asJSON                                     bool
+	skipUnhashed                               bool
 }
 
 func (t *target) register(fs *flag.FlagSet) {
@@ -96,6 +101,7 @@ func (t *target) register(fs *flag.FlagSet) {
 	fs.IntVar(&t.verifierCount, "verifier-count", -1, "")
 	fs.IntVar(&t.maxChains, "max-chains", 10, "")
 	fs.BoolVar(&t.asJSON, "json", false, "")
+	fs.BoolVar(&t.skipUnhashed, "skip-unhashed", false, "")
 }
 
 // check validates the target before anything is run against it.
@@ -126,6 +132,9 @@ func (t *target) check() error {
 				return fmt.Errorf("%s does not apply to jsonl", flagName)
 			}
 		}
+		if t.skipUnhashed {
+			return fmt.Errorf("--skip-unhashed does not apply to jsonl")
+		}
 		return nil
 	}
 	if t.lineHash != "" {
@@ -135,7 +144,9 @@ func (t *target) check() error {
 }
 
 func (t *target) sqlSpec() source.SQLSpec {
-	return sqlSpec(t.table, t.hash, t.prev, t.orderBy, t.chain, t.id)
+	s := sqlSpec(t.table, t.hash, t.prev, t.orderBy, t.chain, t.id)
+	s.SkipUnhashed = t.skipUnhashed
+	return s
 }
 
 func (t *target) describe() string {
@@ -150,38 +161,39 @@ func (t *target) describe() string {
 
 // read loads the log. missingOK lets a file that does not exist yet count as
 // an empty log, which is how a stress run against a fresh log starts.
-func (t *target) read(ctx context.Context, missingOK bool) ([]scan.Row, []scan.Unreadable, error) {
+func (t *target) read(ctx context.Context, missingOK bool) ([]scan.Row, []scan.Unreadable, int, error) {
 	switch t.kind {
 	case "jsonl":
 		f, err := os.Open(t.positional)
 		if err != nil {
 			if missingOK && os.IsNotExist(err) {
-				return nil, nil, nil
+				return nil, nil, 0, nil
 			}
-			return nil, nil, err
+			return nil, nil, 0, err
 		}
 		defer f.Close()
-		return source.ReadJSONL(f, source.JSONLFields{Hash: t.hash, Prev: t.prev, Chain: t.chain, ID: t.id, LineHash: t.lineHash})
+		rows, bad, err := source.ReadJSONL(f, source.JSONLFields{Hash: t.hash, Prev: t.prev, Chain: t.chain, ID: t.id, LineHash: t.lineHash})
+		return rows, bad, 0, err
 	case "sqlite":
 		if _, err := os.Stat(t.positional); err != nil {
 			if missingOK && os.IsNotExist(err) {
-				return nil, nil, nil
+				return nil, nil, 0, nil
 			}
-			return nil, nil, err
+			return nil, nil, 0, err
 		}
-		rows, err := source.ReadSQLite(ctx, t.positional, t.sqlSpec())
-		return rows, nil, err
+		rows, unhashed, err := source.ReadSQLite(ctx, t.positional, t.sqlSpec())
+		return rows, nil, unhashed, err
 	}
-	rows, err := source.ReadPostgres(ctx, t.dsn, t.sqlSpec())
-	return rows, nil, err
+	rows, unhashed, err := source.ReadPostgres(ctx, t.dsn, t.sqlSpec())
+	return rows, nil, unhashed, err
 }
 
 func (t *target) analyze(ctx context.Context, missingOK bool) (scan.Report, error) {
-	rows, bad, err := t.read(ctx, missingOK)
+	rows, bad, unhashed, err := t.read(ctx, missingOK)
 	if err != nil {
 		return scan.Report{}, err
 	}
-	return scan.Analyze(rows, scan.Options{Genesis: t.genesis, VerifierCount: t.verifierCount, Unreadable: bad}), nil
+	return scan.Analyze(rows, scan.Options{Genesis: t.genesis, VerifierCount: t.verifierCount, Unreadable: bad, Unhashed: unhashed}), nil
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -287,6 +299,10 @@ func printText(w io.Writer, what string, rep scan.Report, maxChains int) {
 			}
 		}
 		fmt.Fprintf(w, "RESULT: %s (chains: %s)\n", strings.ToUpper(rep.Verdict), strings.Join(parts, ", "))
+	}
+	if rep.Unhashed > 0 {
+		fmt.Fprintf(w, "note: %d entr%s with no hash left out of the scan (--skip-unhashed); they are outside any chain and were not checked\n",
+			rep.Unhashed, plural(rep.Unhashed))
 	}
 	for _, f := range rep.Global {
 		fmt.Fprintf(w, "\n%s: %s\n", f.Kind, clean(f.Detail))

@@ -41,6 +41,10 @@ type Options struct {
 	// interleaved line). They are not part of any chain, and their presence
 	// alone makes the log broken.
 	Unreadable []Unreadable
+	// Unhashed is how many entries the reader left out because they carry no
+	// hash at all. They are outside any chain, so they are counted and
+	// reported, not judged.
+	Unhashed int
 }
 
 // Unreadable is one entry the reader could not parse.
@@ -107,6 +111,8 @@ type Report struct {
 	PerChain []ChainReport  `json:"chain_reports"`
 	// Unreadable is how many entries could not be parsed.
 	Unreadable int `json:"unreadable_entries"`
+	// Unhashed is how many entries were left out for having no hash.
+	Unhashed int `json:"unhashed_entries_skipped"`
 }
 
 // Clean reports whether nothing at all was found.
@@ -155,7 +161,7 @@ func Analyze(rows []Row, opt Options) Report {
 	}
 	sort.Strings(order)
 
-	rep := Report{Rows: len(rows), Chains: len(order), Counts: map[string]int{}}
+	rep := Report{Rows: len(rows), Chains: len(order), Counts: map[string]int{}, Unhashed: opt.Unhashed}
 	rank := map[string]int{VerdictOK: 0, VerdictReordered: 1, VerdictBroken: 2, VerdictForked: 3}
 	rep.Verdict = VerdictOK
 	for _, c := range order {
