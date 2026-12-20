@@ -1,0 +1,317 @@
+// Command chaincheck checks whether a hash-chained log is still one chain.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/anuclei/chaincheck/internal/scan"
+	"github.com/anuclei/chaincheck/internal/source"
+)
+
+const usage = `chaincheck checks whether a hash-chained log is still one chain.
+
+Usage:
+  chaincheck scan   jsonl|sqlite|postgres [file] [flags]
+  chaincheck stress jsonl|sqlite|postgres [file] --exec CMD | --url URL [flags]
+
+scan reads a log and reports forks, reordering and broken links.
+stress WRITES to the log through a command or request you supply: first one
+append at a time, then from several writers at once, scanning in between.
+Point it at a test instance, never at a log you need to keep.
+
+Scan flags (both commands):
+  --hash NAME           field or column holding each entry's own hash
+  --prev NAME           field or column holding the predecessor's hash
+  --line-hash sha256    jsonl only: entries store no hash of their own; an
+                        entry's hash is the SHA-256 of its line
+  --chain NAME          field or column that separates chains (tenant, session)
+  --id NAME             field or column to identify entries in the report
+  --table NAME          table to read (sqlite, postgres)
+  --order-by COLS       order the project's own verifier reads the table in,
+                        e.g. "id" or "timestamp, id" (sqlite, postgres)
+  --dsn URL             Postgres connection string; defaults to $CHAINCHECK_DSN
+  --genesis VALUE       extra predecessor value meaning "first entry"; repeatable
+  --verifier-count N    entries the project's own verifier reported checking
+  --json                print the full report as JSON
+  --max-chains N        chains to detail in the text report (default 10)
+
+Stress flags:
+  --exec CMD            shell command that performs one append
+  --url URL             send one HTTP request per append instead
+  --method M            HTTP method (default POST)
+  --body TEXT           HTTP request body
+  --header "N: v"       HTTP header; repeatable
+  --writers N           concurrent writers (default 8)
+  --count N             appends per writer (default 25)
+  --control N           appends in the single-writer control (default 20)
+  --settle DURATION     wait before each scan, for logs that buffer writes
+  --timeout DURATION    limit per append (default 30s)
+
+In --exec, --url, --body and --header, {writer}, {n}, {phase} and {run} are
+replaced with the writer number, the append number, "control" or "concurrent",
+and an id unique to this run.
+
+For jsonl, --hash and --prev are detected from common names when omitted, and
+may be dotted paths such as data.prev_hash. Entries are read in file order.
+
+Exit status: 0 nothing found (stress: pass), 1 something found or no entries read
+(stress: fail), 2 could not run, 3 stress was inconclusive.
+`
+
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ",") }
+func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+
+// target holds the flags that say which log to read and how.
+type target struct {
+	kind, positional                           string
+	hash, prev, chain, id, table, orderBy, dsn string
+	lineHash                                   string
+	genesis                                    multi
+	verifierCount, maxChains                   int
+	asJSON                                     bool
+}
+
+func (t *target) register(fs *flag.FlagSet) {
+	fs.StringVar(&t.hash, "hash", "", "")
+	fs.StringVar(&t.prev, "prev", "", "")
+	fs.StringVar(&t.lineHash, "line-hash", "", "")
+	fs.StringVar(&t.chain, "chain", "", "")
+	fs.StringVar(&t.id, "id", "", "")
+	fs.StringVar(&t.table, "table", "", "")
+	fs.StringVar(&t.orderBy, "order-by", "", "")
+	fs.StringVar(&t.dsn, "dsn", "", "")
+	fs.Var(&t.genesis, "genesis", "")
+	fs.IntVar(&t.verifierCount, "verifier-count", -1, "")
+	fs.IntVar(&t.maxChains, "max-chains", 10, "")
+	fs.BoolVar(&t.asJSON, "json", false, "")
+}
+
+// check validates the target before anything is run against it.
+func (t *target) check() error {
+	switch t.kind {
+	case "jsonl", "sqlite":
+		if t.positional == "" {
+			return fmt.Errorf("%s needs a file", t.kind)
+		}
+		if t.lineHash != "" && t.kind != "jsonl" {
+			return fmt.Errorf("--line-hash only applies to jsonl")
+		}
+	case "postgres":
+		if t.dsn == "" {
+			t.dsn = os.Getenv("CHAINCHECK_DSN")
+		}
+		if t.dsn == "" {
+			return fmt.Errorf("postgres needs --dsn or $CHAINCHECK_DSN")
+		}
+	default:
+		return fmt.Errorf("unknown log type %q; use jsonl, sqlite or postgres", t.kind)
+	}
+	return nil
+}
+
+func (t *target) describe() string {
+	switch t.kind {
+	case "jsonl":
+		return t.positional
+	case "sqlite":
+		return t.positional + " table " + t.table
+	}
+	return "postgres table " + t.table
+}
+
+// read loads the log. missingOK lets a file that does not exist yet count as
+// an empty log, which is how a stress run against a fresh log starts.
+func (t *target) read(ctx context.Context, missingOK bool) ([]scan.Row, error) {
+	switch t.kind {
+	case "jsonl":
+		f, err := os.Open(t.positional)
+		if err != nil {
+			if missingOK && os.IsNotExist(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		defer f.Close()
+		return source.ReadJSONL(f, source.JSONLFields{Hash: t.hash, Prev: t.prev, Chain: t.chain, ID: t.id, LineHash: t.lineHash})
+	case "sqlite":
+		if _, err := os.Stat(t.positional); err != nil {
+			if missingOK && os.IsNotExist(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return source.ReadSQLite(ctx, t.positional, sqlSpec(t.table, t.hash, t.prev, t.orderBy, t.chain, t.id))
+	}
+	return source.ReadPostgres(ctx, t.dsn, sqlSpec(t.table, t.hash, t.prev, t.orderBy, t.chain, t.id))
+}
+
+func (t *target) analyze(ctx context.Context, missingOK bool) (scan.Report, error) {
+	rows, err := t.read(ctx, missingOK)
+	if err != nil {
+		return scan.Report{}, err
+	}
+	return scan.Analyze(rows, scan.Options{Genesis: t.genesis, VerifierCount: t.verifierCount}), nil
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) < 2 || (args[0] != "scan" && args[0] != "stress") {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	t := &target{kind: args[1]}
+	rest := args[2:]
+
+	// Allow the positional file before or after the flags.
+	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		t.positional, rest = rest[0], rest[1:]
+	}
+
+	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usage) }
+	t.register(fs)
+	var so stressOpts
+	if args[0] == "stress" {
+		so.register(fs)
+	}
+	if err := fs.Parse(rest); err != nil {
+		return 2
+	}
+	if t.positional == "" && fs.NArg() > 0 {
+		t.positional = fs.Arg(0)
+	}
+
+	fail := func(err error) int {
+		fmt.Fprintln(stderr, "chaincheck:", err)
+		return 2
+	}
+	if err := t.check(); err != nil {
+		return fail(err)
+	}
+	ctx := context.Background()
+
+	if args[0] == "stress" {
+		return runStress(ctx, t, so, stdout, fail)
+	}
+
+	rep, err := t.analyze(ctx, false)
+	if err != nil {
+		return fail(err)
+	}
+	if t.asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return fail(err)
+		}
+	} else {
+		printText(stdout, t.describe(), rep, t.maxChains)
+	}
+	// An empty scan must not pass: "checked nothing" is not "found nothing".
+	if rep.Rows == 0 || !rep.Clean() {
+		return 1
+	}
+	return 0
+}
+
+func sqlSpec(table, hash, prev, orderBy, chain, id string) source.SQLSpec {
+	if hash == "" {
+		hash = "hash"
+	}
+	if prev == "" {
+		prev = "prev_hash"
+	}
+	return source.SQLSpec{Table: table, Hash: hash, Prev: prev, OrderBy: orderBy, Chain: chain, ID: id}
+}
+
+func short(h string) string {
+	if len(h) > 16 {
+		return h[:16] + "…"
+	}
+	return h
+}
+
+func printText(w io.Writer, what string, rep scan.Report, maxChains int) {
+	fmt.Fprintf(w, "%s: %d entries in %d chain(s)\n", what, rep.Rows, rep.Chains)
+	if rep.Rows == 0 {
+		fmt.Fprintln(w, "RESULT: nothing to check (no entries read)")
+	} else if rep.Clean() {
+		fmt.Fprintln(w, "RESULT: ok — every chain is a single line, stored in link order")
+	} else {
+		var parts []string
+		for _, v := range []string{scan.VerdictForked, scan.VerdictBroken, scan.VerdictReordered, scan.VerdictOK} {
+			if n := rep.Counts[v]; n > 0 {
+				parts = append(parts, fmt.Sprintf("%d %s", n, v))
+			}
+		}
+		fmt.Fprintf(w, "RESULT: %s (chains: %s)\n", strings.ToUpper(rep.Verdict), strings.Join(parts, ", "))
+	}
+	for _, f := range rep.Global {
+		fmt.Fprintf(w, "\n%s: %s\n", f.Kind, f.Detail)
+	}
+
+	printChains(w, rep.PerChain, maxChains)
+
+	switch rep.Verdict {
+	case scan.VerdictReordered:
+		fmt.Fprintln(w, "\nReordered means the links still form one line, but the entries are stored in a different order.")
+		fmt.Fprintln(w, "A verifier that walks in stored order will report tampering that did not happen.")
+	case scan.VerdictForked:
+		fmt.Fprintln(w, "\nForked means the log is no longer one line: several entries follow the same predecessor.")
+		fmt.Fprintln(w, "Concurrent writers that each read the same chain head produce this without any tampering.")
+	}
+}
+
+func printChains(w io.Writer, chains []scan.ChainReport, maxChains int) {
+	shown := 0
+	for _, c := range chains {
+		if c.Verdict == scan.VerdictOK && len(c.Findings) == 0 {
+			continue
+		}
+		if shown == maxChains {
+			fmt.Fprintf(w, "\n… more chains with findings not shown; use --max-chains or --json\n")
+			break
+		}
+		shown++
+		name := c.Chain
+		if name == "" {
+			name = "(single chain)"
+		}
+		fmt.Fprintf(w, "\nchain %s: %s, %d entries\n", name, strings.ToUpper(c.Verdict), c.Rows)
+		if c.WalkBreaks > 0 {
+			fmt.Fprintf(w, "  a verifier walking in stored order fails at %d entr%s, first at %s\n",
+				c.WalkBreaks, plural(c.WalkBreaks), c.FirstWalkBreak)
+		}
+		for _, f := range c.Findings {
+			line := "  " + f.Kind + ": " + f.Detail
+			if f.Hash != "" {
+				line += " (" + short(f.Hash) + ")"
+			}
+			fmt.Fprintln(w, line)
+			if len(f.IDs) > 0 {
+				more := ""
+				if f.Count > len(f.IDs) {
+					more = fmt.Sprintf(" and %d more", f.Count-len(f.IDs))
+				}
+				fmt.Fprintf(w, "    entries: %s%s\n", strings.Join(f.IDs, ", "), more)
+			}
+		}
+	}
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return "y"
+	}
+	return "ies"
+}

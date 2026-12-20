@@ -1,0 +1,118 @@
+package source
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestReadJSONLDetectsFieldsAndNulls(t *testing.T) {
+	in := `{"seq":0,"hash":"a","prev_hash":null}
+
+{"seq":1,"hash":"b","prev_hash":"a"}
+`
+	rows, err := ReadJSONL(strings.NewReader(in), JSONLFields{ID: "seq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || !rows[0].PrevNull || rows[1].Prev != "a" || rows[1].ID != "1" {
+		t.Fatalf("unexpected rows: %+v", rows)
+	}
+}
+
+func TestReadJSONLDottedPathsAndChain(t *testing.T) {
+	in := `{"org":"o1","data":{"hash":"a","prev_hash":"0"}}
+{"org":"o2","data":{"hash":"x","prev_hash":"0"}}
+`
+	rows, err := ReadJSONL(strings.NewReader(in), JSONLFields{Hash: "data.hash", Prev: "data.prev_hash", Chain: "org"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].Chain != "o1" || rows[1].Chain != "o2" || rows[1].Hash != "x" || rows[0].ID != "line 1" {
+		t.Fatalf("unexpected rows: %+v", rows)
+	}
+}
+
+func TestReadJSONLErrors(t *testing.T) {
+	if _, err := ReadJSONL(strings.NewReader(`{"foo":1}`), JSONLFields{}); err == nil {
+		t.Error("want an error when no hash field can be found")
+	}
+	if _, err := ReadJSONL(strings.NewReader(`not json`), JSONLFields{}); err == nil {
+		t.Error("want an error for a non-JSON line")
+	}
+	if _, err := ReadJSONL(strings.NewReader(`{"hash":"a","prev_hash":null}`+"\n"+`{"prev_hash":"a"}`), JSONLFields{}); err == nil {
+		t.Error("want an error when a later entry has no hash")
+	}
+}
+
+func TestSQLSpecRejectsNonIdentifiers(t *testing.T) {
+	ok := SQLSpec{Table: "public.audit", Hash: "hash", Prev: "prev_hash", OrderBy: "timestamp, id DESC"}
+	if err := ok.validate(); err != nil {
+		t.Fatalf("valid spec rejected: %v", err)
+	}
+	bad := []SQLSpec{
+		{Table: "audit; drop table x", Hash: "h", Prev: "p", OrderBy: "id"},
+		{Table: "audit", Hash: "h", Prev: "p", OrderBy: "id; select 1"},
+		{Table: "audit", Hash: "h", Prev: "p", OrderBy: "id", Chain: "a b"},
+		{Table: "audit", Hash: "h", Prev: "p"},
+	}
+	for _, s := range bad {
+		if err := s.validate(); err == nil {
+			t.Errorf("spec %+v should be rejected", s)
+		}
+	}
+}
+
+func TestReadSQLiteIsReadOnlyAndHandlesBlobs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`create table audit (id integer primary key, tenant text, h blob, p blob);
+		insert into audit (tenant, h, p) values ('t1', x'ff01', null), ('t1', x'ff02', x'ff01'), ('t2', x'aa', x'0000');`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	spec := SQLSpec{Table: "audit", Hash: "h", Prev: "p", OrderBy: "id", Chain: "tenant", ID: "id"}
+	rows, err := ReadSQLite(context.Background(), path, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 || rows[0].Hash != "ff01" || !rows[0].PrevNull || rows[1].Prev != "ff01" || rows[2].Chain != "t2" || rows[2].ID != "3" {
+		t.Fatalf("unexpected rows: %+v", rows)
+	}
+
+	// The read-only handle must refuse writes.
+	ro, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if _, err := ro.Exec(`delete from audit`); err == nil {
+		t.Fatal("read-only connection accepted a write")
+	}
+}
+
+// Some logs store only the predecessor's hash; an entry's own hash is the
+// digest of its line.
+func TestReadJSONLLineHash(t *testing.T) {
+	first := `{"id":"a","previous_hash":"genesis"}`
+	sum := sha256.Sum256([]byte(first))
+	second := `{"id":"b","previous_hash":"` + hex.EncodeToString(sum[:]) + `"}`
+	rows, err := ReadJSONL(strings.NewReader(first+"\n"+second+"  \n"), JSONLFields{LineHash: "sha256", ID: "id"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Hash != hex.EncodeToString(sum[:]) || rows[1].Prev != rows[0].Hash {
+		t.Fatalf("line hashes do not link: %+v", rows)
+	}
+	if _, err := ReadJSONL(strings.NewReader(first), JSONLFields{LineHash: "md5"}); err == nil {
+		t.Fatal("want an error for an unsupported digest")
+	}
+}
