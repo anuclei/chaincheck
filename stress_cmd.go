@@ -71,6 +71,12 @@ func runStress(ctx context.Context, t *target, o stressOpts, stdout io.Writer, f
 	if o.count < 1 || o.control < 1 {
 		return fail(fmt.Errorf("--count and --control must be at least 1"))
 	}
+	if o.timeout <= 0 {
+		return fail(fmt.Errorf("--timeout must be greater than zero"))
+	}
+	if o.settle < 0 {
+		return fail(fmt.Errorf("--settle must not be negative"))
+	}
 
 	sc := func(ctx context.Context) (scan.Report, error) { return t.analyze(ctx, true) }
 	res, err := stress.Run(ctx, a, sc, stress.Config{
@@ -116,17 +122,17 @@ func printPhase(w io.Writer, name string, st stress.PhaseStats, d stress.Delta) 
 			msgs = msgs[:3]
 		}
 		for _, m := range msgs {
-			fmt.Fprintf(w, "              %d× %s\n", st.Errors[m], m)
+			fmt.Fprintf(w, "              %d× %s\n", st.Errors[m], clean(m))
 		}
 	}
 }
 
 func printStress(w io.Writer, t *target, res stress.Result) {
-	fmt.Fprintf(w, "%s (run %s)\n", t.describe(), res.Run)
+	fmt.Fprintf(w, "%s (run %s)\n", clean(t.describe()), res.Run)
 	fmt.Fprintf(w, "  %-11s %d entries → %s\n", "baseline", res.BaselineRows, strings.ToUpper(res.BaselineVerdict))
 	printPhase(w, "control", res.Control, res.ControlDelta)
 	printPhase(w, "concurrent", res.Concurrent, res.ConcurrentDelta)
-	fmt.Fprintf(w, "\nRESULT: %s — %s\n", strings.ToUpper(res.Outcome), res.Reason)
+	fmt.Fprintf(w, "\nRESULT: %s — %s\n", strings.ToUpper(res.Outcome), clean(res.Reason))
 
 	caused := res.ConcurrentDelta.Caused
 	if len(res.ControlDelta.Caused) > 0 {
@@ -135,5 +141,8 @@ func printStress(w io.Writer, t *target, res stress.Result) {
 	if len(caused) > 0 {
 		fmt.Fprintf(w, "\nDamage caused, %d chain(s):\n", len(caused))
 		printChains(w, caused, t.maxChains)
+	}
+	if n := res.ControlDelta.UnreadableAdded + res.ConcurrentDelta.UnreadableAdded; n > 0 {
+		fmt.Fprintf(w, "\n%d entr%s could not be parsed after the run: torn or interleaved writes.\n", n, plural(n))
 	}
 }

@@ -37,6 +37,16 @@ type Options struct {
 	// VerifierCount is the number of entries the project's own verifier said
 	// it checked. Negative means not supplied.
 	VerifierCount int
+	// Unreadable lists entries that could not be parsed at all (a torn or
+	// interleaved line). They are not part of any chain, and their presence
+	// alone makes the log broken.
+	Unreadable []Unreadable
+}
+
+// Unreadable is one entry the reader could not parse.
+type Unreadable struct {
+	ID     string
+	Reason string
 }
 
 // Kinds of finding.
@@ -48,6 +58,7 @@ const (
 	KindOrderMismatch = "order_mismatch"
 	KindMidChainStart = "starts_mid_chain"
 	KindCoverage      = "verifier_coverage"
+	KindUnreadable    = "unreadable_entry"
 )
 
 // Verdicts, from worst to best.
@@ -94,6 +105,8 @@ type Report struct {
 	Counts   map[string]int `json:"chains_by_verdict"`
 	Global   []Finding      `json:"findings,omitempty"`
 	PerChain []ChainReport  `json:"chain_reports"`
+	// Unreadable is how many entries could not be parsed.
+	Unreadable int `json:"unreadable_entries"`
 }
 
 // Clean reports whether nothing at all was found.
@@ -151,6 +164,22 @@ func Analyze(rows []Row, opt Options) Report {
 		rep.Counts[cr.Verdict]++
 		if rank[cr.Verdict] > rank[rep.Verdict] {
 			rep.Verdict = cr.Verdict
+		}
+	}
+
+	if n := len(opt.Unreadable); n > 0 {
+		rep.Unreadable = n
+		ids := make([]string, 0, n)
+		for _, u := range opt.Unreadable {
+			ids = append(ids, u.ID)
+		}
+		rep.Global = append(rep.Global, Finding{
+			Kind: KindUnreadable, IDs: capIDs(ids), Count: n,
+			Detail: countOf(n, "entry", "entries") + " could not be parsed (" + opt.Unreadable[0].Reason +
+				"); writers whose output interleaved, or a write cut short, produce this",
+		})
+		if rank[rep.Verdict] < rank[VerdictBroken] {
+			rep.Verdict = VerdictBroken
 		}
 	}
 
@@ -216,18 +245,9 @@ func analyzeChain(name string, rows []Row, extra map[string]bool) ChainReport {
 			})
 		}
 	}
-	if len(roots) > 1 {
-		forked = true
-		cr.Findings = append(cr.Findings, Finding{
-			Kind: KindMultipleRoots, IDs: capIDs(roots), Count: len(roots),
-			Detail: itoa(len(roots)) + " entries claim to be the first entry of this chain; " +
-				"writers that each started their own chain produce this, and so do logs that " +
-				"deliberately store unchained entries",
-		})
-	}
-
 	// Walk in stored order, as a simple verifier would.
 	broken := false
+	midStart := ""
 	var mismatchIDs []string
 	for i, r := range rows {
 		gen := isGenesis(r, extra)
@@ -245,13 +265,14 @@ func analyzeChain(name string, rows []Row, extra map[string]bool) ChainReport {
 			cr.FirstWalkBreak = r.ID
 		}
 		if gen {
-			continue // counted under multiple_roots
+			continue // a starting point that is not stored first; judged below
 		}
 		if _, exists := byHash[r.Prev]; exists {
 			mismatchIDs = append(mismatchIDs, r.ID)
 			continue
 		}
 		if i == 0 {
+			midStart = r.ID
 			cr.Findings = append(cr.Findings, Finding{
 				Kind: KindMidChainStart, Hash: r.Prev, IDs: []string{r.ID}, Count: 1,
 				Detail: "the first entry names a predecessor that is not in the scanned data; " +
@@ -263,6 +284,22 @@ func analyzeChain(name string, rows []Row, extra map[string]bool) ChainReport {
 		cr.Findings = append(cr.Findings, Finding{
 			Kind: KindDangling, Hash: r.Prev, IDs: []string{r.ID}, Count: 1,
 			Detail: "the entry names a predecessor that matches no entry in this chain",
+		})
+	}
+	// A chain has one starting point: either one entry marked as first, or a
+	// first entry whose predecessor lies outside the scanned data. More than
+	// one means the log is several separate lines, not one.
+	starts := roots
+	if midStart != "" {
+		starts = append([]string{midStart}, roots...)
+	}
+	if len(starts) > 1 {
+		forked = true
+		cr.Findings = append(cr.Findings, Finding{
+			Kind: KindMultipleRoots, IDs: capIDs(starts), Count: len(starts),
+			Detail: itoa(len(starts)) + " entries start a chain here (marked as first, or naming a " +
+				"predecessor outside the scanned data); writers that each started their own chain " +
+				"produce this, and so do logs that deliberately store unchained entries",
 		})
 	}
 	if len(mismatchIDs) > 0 {
@@ -289,3 +326,10 @@ func analyzeChain(name string, rows []Row, extra map[string]bool) ChainReport {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+func countOf(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return itoa(n) + " " + many
+}

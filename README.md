@@ -38,6 +38,9 @@ It also reports:
 
 - **`walk_breaks`**: how many entries a simple verifier, walking the log in
   stored order, would trip over, and where the first one is.
+- **`unreadable_entry`**: lines in a JSON-lines log that cannot be parsed.
+  Writers whose output interleaved, or a write that was cut short, leave
+  these behind. They make the log `broken`; the scan carries on past them.
 - **`verifier_coverage`**: if you pass `--verifier-count N` (the number of
   entries the project's own verifier said it checked) and that differs from the
   number of entries in the log, the verifier is not reading this log.
@@ -113,7 +116,7 @@ chaincheck scan postgres \
 That is what makes `reordered` and `walk_breaks` meaningful: they describe what
 that verifier will see.
 
-Other flags: `--chain` to separate chains by tenant or session, `--id` to name
+Flags and the file name may come in any order. Other flags: `--chain` to separate chains by tenant or session, `--id` to name
 entries in the report, `--genesis VALUE` for a project-specific "first entry"
 marker (NULL, empty, all zeros and `genesis` are recognised already), `--json`
 for the full report.
@@ -195,10 +198,19 @@ RESULT: FAIL — the log stayed sound with one writer and came out forked with 4
 | `fail` | 1 | Sound with one writer, damaged with several. |
 | `inconclusive` | 3 | The run cannot tell you either way; the reason is printed. |
 
-A run is inconclusive when every append failed, when appends succeeded but the
-log did not grow (the scan is reading a different log, or writes are buffered:
-see `--settle`), when the control itself damaged the log, or when no two
-appends were ever in flight at the same time.
+A run is inconclusive when:
+
+- every append failed;
+- appends succeeded but the log did not grow (the scan is reading a different
+  log, or writes are buffered: see `--settle`);
+- the control itself damaged the log;
+- no two successful appends were ever in flight at the same time;
+- concurrent appends reported success but fewer entries reached the log than
+  the control's rate predicts. Entries may have been lost or overwritten, or
+  may still be in a buffer; the tool cannot tell which, so it does not pass.
+
+Bad settings are rejected before anything is written: `stress` checks the scan
+flags first and performs no append if they cannot work.
 
 ### What stress cannot show
 
@@ -207,8 +219,8 @@ appends were ever in flight at the same time.
 - **It drives the log from outside**, one process or one request per append.
   It cannot reach a race between threads inside a single process. For that,
   write the entries with the project's own code and run `scan` on the result.
-- **"In flight at once" is measured around the whole append**, including time
-  spent waiting. It shows the writers overlapped, not that their critical
+- **"In flight at once" counts successful appends only, and is measured around
+  the whole append**, including time spent waiting. It shows the writers overlapped, not that their critical
   sections did.
 - **Rejected appends are counted, not judged.** A log that refuses most
   concurrent writes may be protecting itself or may be broken in another way;

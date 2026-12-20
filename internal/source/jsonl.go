@@ -72,13 +72,20 @@ func detect(obj map[string]any, names []string) string {
 }
 
 // ReadJSONL reads one entry per line, in file order. Blank lines are skipped.
-func ReadJSONL(r io.Reader, f JSONLFields) ([]scan.Row, error) {
+//
+// A line that is not a JSON object is not an error: concurrent writers to a
+// file produce torn and interleaved lines, and that is damage to report, not a
+// reason to stop. Such lines are returned separately. Only a file in which no
+// line parses is rejected, since that is not a JSON-lines log at all.
+func ReadJSONL(r io.Reader, f JSONLFields) ([]scan.Row, []scan.Unreadable, error) {
 	if f.LineHash != "" && f.LineHash != "sha256" {
-		return nil, fmt.Errorf("--line-hash %q is not supported; use sha256", f.LineHash)
+		return nil, nil, fmt.Errorf("--line-hash %q is not supported; use sha256", f.LineHash)
 	}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
 	var rows []scan.Row
+	var bad []scan.Unreadable
+	prevSeen := f.Prev != ""
 	line := 0
 	for sc.Scan() {
 		line++
@@ -86,39 +93,49 @@ func ReadJSONL(r io.Reader, f JSONLFields) ([]scan.Row, error) {
 		if text == "" {
 			continue
 		}
+		id := "line " + strconv.Itoa(line)
 		dec := json.NewDecoder(strings.NewReader(text))
 		dec.UseNumber()
 		var obj map[string]any
-		if err := dec.Decode(&obj); err != nil {
-			return nil, fmt.Errorf("line %d: not a JSON object: %w", line, err)
+		if err := dec.Decode(&obj); err != nil || obj == nil {
+			bad = append(bad, scan.Unreadable{ID: id, Reason: "not a JSON object"})
+			continue
+		}
+		if dec.More() {
+			bad = append(bad, scan.Unreadable{ID: id, Reason: "more than one JSON value on the line"})
+			continue
 		}
 		if f.LineHash == "" && f.Hash == "" {
 			if f.Hash = detect(obj, DefaultHashNames); f.Hash == "" {
-				return nil, fmt.Errorf("line %d: no hash field found (tried %s); name it with --hash",
+				return nil, nil, fmt.Errorf("line %d: no hash field found (tried %s); name it with --hash",
 					line, strings.Join(DefaultHashNames, ", "))
 			}
 		}
+		// The first entry of a chain may simply omit the predecessor field, so
+		// keep looking for its name until an entry carries one.
 		if f.Prev == "" {
-			if f.Prev = detect(obj, DefaultPrevNames); f.Prev == "" {
-				return nil, fmt.Errorf("line %d: no predecessor field found (tried %s); name it with --prev",
-					line, strings.Join(DefaultPrevNames, ", "))
-			}
+			f.Prev = detect(obj, DefaultPrevNames)
 		}
-		row := scan.Row{ID: "line " + strconv.Itoa(line)}
+		row := scan.Row{ID: id}
 		if f.LineHash != "" {
 			sum := sha256.Sum256([]byte(text))
 			row.Hash = hex.EncodeToString(sum[:])
 		} else {
 			hv, ok := lookup(obj, f.Hash)
 			if !ok || hv == nil {
-				return nil, fmt.Errorf("line %d: field %q is missing", line, f.Hash)
+				bad = append(bad, scan.Unreadable{ID: id, Reason: "entry has no " + f.Hash + " field"})
+				continue
 			}
 			row.Hash = asString(hv)
 		}
-		if pv, ok := lookup(obj, f.Prev); !ok || pv == nil {
-			row.PrevNull = true
-		} else {
-			row.Prev = asString(pv)
+		row.PrevNull = true
+		if f.Prev != "" {
+			if pv, ok := lookup(obj, f.Prev); ok && pv != nil {
+				row.Prev, row.PrevNull = asString(pv), false
+				prevSeen = true
+			} else if ok {
+				prevSeen = true
+			}
 		}
 		if f.Chain != "" {
 			if cv, ok := lookup(obj, f.Chain); ok && cv != nil {
@@ -133,7 +150,18 @@ func ReadJSONL(r io.Reader, f JSONLFields) ([]scan.Row, error) {
 		rows = append(rows, row)
 	}
 	if err := sc.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return rows, nil
+	if len(rows) == 0 && len(bad) > 0 {
+		return nil, nil, fmt.Errorf("no line could be read as an entry (first problem at %s: %s); is this a JSON-lines log?",
+			bad[0].ID, bad[0].Reason)
+	}
+	// With several entries and no predecessor field in any of them, the scan
+	// would call every entry a first entry. That is a wrong field name far
+	// more often than a real log, so say so.
+	if len(rows) > 1 && !prevSeen {
+		return nil, nil, fmt.Errorf("no entry has a predecessor field (tried %s); name it with --prev",
+			strings.Join(DefaultPrevNames, ", "))
+	}
+	return rows, bad, nil
 }

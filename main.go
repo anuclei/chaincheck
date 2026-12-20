@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/anuclei/chaincheck/internal/scan"
 	"github.com/anuclei/chaincheck/internal/source"
@@ -103,9 +105,6 @@ func (t *target) check() error {
 		if t.positional == "" {
 			return fmt.Errorf("%s needs a file", t.kind)
 		}
-		if t.lineHash != "" && t.kind != "jsonl" {
-			return fmt.Errorf("--line-hash only applies to jsonl")
-		}
 	case "postgres":
 		if t.dsn == "" {
 			t.dsn = os.Getenv("CHAINCHECK_DSN")
@@ -116,7 +115,27 @@ func (t *target) check() error {
 	default:
 		return fmt.Errorf("unknown log type %q; use jsonl, sqlite or postgres", t.kind)
 	}
-	return nil
+	// Everything below is checked here, before any command runs, so that
+	// stress never writes to a log and only then finds the scan cannot work.
+	if t.kind == "jsonl" {
+		if t.lineHash != "" && t.lineHash != "sha256" {
+			return fmt.Errorf("--line-hash %q is not supported; use sha256", t.lineHash)
+		}
+		for flagName, v := range map[string]string{"--table": t.table, "--order-by": t.orderBy, "--dsn": t.dsn} {
+			if v != "" {
+				return fmt.Errorf("%s does not apply to jsonl", flagName)
+			}
+		}
+		return nil
+	}
+	if t.lineHash != "" {
+		return fmt.Errorf("--line-hash only applies to jsonl")
+	}
+	return t.sqlSpec().Validate()
+}
+
+func (t *target) sqlSpec() source.SQLSpec {
+	return sqlSpec(t.table, t.hash, t.prev, t.orderBy, t.chain, t.id)
 }
 
 func (t *target) describe() string {
@@ -131,36 +150,38 @@ func (t *target) describe() string {
 
 // read loads the log. missingOK lets a file that does not exist yet count as
 // an empty log, which is how a stress run against a fresh log starts.
-func (t *target) read(ctx context.Context, missingOK bool) ([]scan.Row, error) {
+func (t *target) read(ctx context.Context, missingOK bool) ([]scan.Row, []scan.Unreadable, error) {
 	switch t.kind {
 	case "jsonl":
 		f, err := os.Open(t.positional)
 		if err != nil {
 			if missingOK && os.IsNotExist(err) {
-				return nil, nil
+				return nil, nil, nil
 			}
-			return nil, err
+			return nil, nil, err
 		}
 		defer f.Close()
 		return source.ReadJSONL(f, source.JSONLFields{Hash: t.hash, Prev: t.prev, Chain: t.chain, ID: t.id, LineHash: t.lineHash})
 	case "sqlite":
 		if _, err := os.Stat(t.positional); err != nil {
 			if missingOK && os.IsNotExist(err) {
-				return nil, nil
+				return nil, nil, nil
 			}
-			return nil, err
+			return nil, nil, err
 		}
-		return source.ReadSQLite(ctx, t.positional, sqlSpec(t.table, t.hash, t.prev, t.orderBy, t.chain, t.id))
+		rows, err := source.ReadSQLite(ctx, t.positional, t.sqlSpec())
+		return rows, nil, err
 	}
-	return source.ReadPostgres(ctx, t.dsn, sqlSpec(t.table, t.hash, t.prev, t.orderBy, t.chain, t.id))
+	rows, err := source.ReadPostgres(ctx, t.dsn, t.sqlSpec())
+	return rows, nil, err
 }
 
 func (t *target) analyze(ctx context.Context, missingOK bool) (scan.Report, error) {
-	rows, err := t.read(ctx, missingOK)
+	rows, bad, err := t.read(ctx, missingOK)
 	if err != nil {
 		return scan.Report{}, err
 	}
-	return scan.Analyze(rows, scan.Options{Genesis: t.genesis, VerifierCount: t.verifierCount}), nil
+	return scan.Analyze(rows, scan.Options{Genesis: t.genesis, VerifierCount: t.verifierCount, Unreadable: bad}), nil
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -171,11 +192,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	t := &target{kind: args[1]}
 	rest := args[2:]
 
-	// Allow the positional file before or after the flags.
-	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
-		t.positional, rest = rest[0], rest[1:]
-	}
-
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usage) }
@@ -184,16 +200,28 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if args[0] == "stress" {
 		so.register(fs)
 	}
-	if err := fs.Parse(rest); err != nil {
-		return 2
-	}
-	if t.positional == "" && fs.NArg() > 0 {
-		t.positional = fs.Arg(0)
-	}
-
 	fail := func(err error) int {
-		fmt.Fprintln(stderr, "chaincheck:", err)
+		fmt.Fprintln(stderr, "chaincheck:", clean(err.Error()))
 		return 2
+	}
+	// The file and the flags may come in any order. Go's flag package stops
+	// at the first non-flag argument, so keep parsing past it; otherwise every
+	// flag after the file name would be dropped without a word.
+	for {
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		if t.positional != "" {
+			return fail(fmt.Errorf("unexpected argument %q (the log is already %q)", fs.Arg(0), t.positional))
+		}
+		t.positional = fs.Arg(0)
+		rest = fs.Args()[1:]
+	}
+	if t.kind == "postgres" && t.positional != "" {
+		return fail(fmt.Errorf("unexpected argument %q; postgres takes --dsn, not a file", t.positional))
 	}
 	if err := t.check(); err != nil {
 		return fail(err)
@@ -242,11 +270,15 @@ func short(h string) string {
 }
 
 func printText(w io.Writer, what string, rep scan.Report, maxChains int) {
-	fmt.Fprintf(w, "%s: %d entries in %d chain(s)\n", what, rep.Rows, rep.Chains)
+	fmt.Fprintf(w, "%s: %d entries in %d chain(s)\n", clean(what), rep.Rows, rep.Chains)
 	if rep.Rows == 0 {
 		fmt.Fprintln(w, "RESULT: nothing to check (no entries read)")
 	} else if rep.Clean() {
 		fmt.Fprintln(w, "RESULT: ok — every chain is a single line, stored in link order")
+	} else if rep.Verdict == scan.VerdictOK {
+		// The chains are sound but something else is wrong (the verifier's
+		// count does not match). Never print a bare OK next to a failing exit.
+		fmt.Fprintln(w, "RESULT: CHAINS OK, BUT SEE BELOW — the scan found a problem that is not in the chains themselves")
 	} else {
 		var parts []string
 		for _, v := range []string{scan.VerdictForked, scan.VerdictBroken, scan.VerdictReordered, scan.VerdictOK} {
@@ -257,7 +289,14 @@ func printText(w io.Writer, what string, rep scan.Report, maxChains int) {
 		fmt.Fprintf(w, "RESULT: %s (chains: %s)\n", strings.ToUpper(rep.Verdict), strings.Join(parts, ", "))
 	}
 	for _, f := range rep.Global {
-		fmt.Fprintf(w, "\n%s: %s\n", f.Kind, f.Detail)
+		fmt.Fprintf(w, "\n%s: %s\n", f.Kind, clean(f.Detail))
+		if len(f.IDs) > 0 {
+			more := ""
+			if f.Count > len(f.IDs) {
+				more = fmt.Sprintf(" and %d more", f.Count-len(f.IDs))
+			}
+			fmt.Fprintf(w, "    entries: %s%s\n", clean(strings.Join(f.IDs, ", ")), more)
+		}
 	}
 
 	printChains(w, rep.PerChain, maxChains)
@@ -287,15 +326,15 @@ func printChains(w io.Writer, chains []scan.ChainReport, maxChains int) {
 		if name == "" {
 			name = "(single chain)"
 		}
-		fmt.Fprintf(w, "\nchain %s: %s, %d entries\n", name, strings.ToUpper(c.Verdict), c.Rows)
+		fmt.Fprintf(w, "\nchain %s: %s, %d entries\n", clean(name), strings.ToUpper(c.Verdict), c.Rows)
 		if c.WalkBreaks > 0 {
 			fmt.Fprintf(w, "  a verifier walking in stored order fails at %d entr%s, first at %s\n",
-				c.WalkBreaks, plural(c.WalkBreaks), c.FirstWalkBreak)
+				c.WalkBreaks, plural(c.WalkBreaks), clean(c.FirstWalkBreak))
 		}
 		for _, f := range c.Findings {
 			line := "  " + f.Kind + ": " + f.Detail
 			if f.Hash != "" {
-				line += " (" + short(f.Hash) + ")"
+				line += " (" + clean(short(f.Hash)) + ")"
 			}
 			fmt.Fprintln(w, line)
 			if len(f.IDs) > 0 {
@@ -303,10 +342,29 @@ func printChains(w io.Writer, chains []scan.ChainReport, maxChains int) {
 				if f.Count > len(f.IDs) {
 					more = fmt.Sprintf(" and %d more", f.Count-len(f.IDs))
 				}
-				fmt.Fprintf(w, "    entries: %s%s\n", strings.Join(f.IDs, ", "), more)
+				fmt.Fprintf(w, "    entries: %s%s\n", clean(strings.Join(f.IDs, ", ")), more)
 			}
 		}
 	}
+}
+
+// clean makes a value from the log safe to print on a terminal. Chain names,
+// entry ids and hashes come from the log being scanned, which may be hostile;
+// printed raw, control characters in them could rewrite the screen or hide the
+// result. Anything that is not printable is shown as an escape instead.
+func clean(s string) string {
+	ok := true
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			ok = false
+			break
+		}
+	}
+	if ok {
+		return s
+	}
+	q := strconv.QuoteToASCII(s)
+	return q[1 : len(q)-1]
 }
 
 func plural(n int) string {

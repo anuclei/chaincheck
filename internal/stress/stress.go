@@ -54,6 +54,12 @@ func (e ExecAppender) Append(ctx context.Context, v Vars) error {
 	cmd := exec.CommandContext(ctx, "sh", "-c", Expand(e.Command, v))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	// On timeout, stop the whole process group, not just the shell: a child
+	// the shell started would otherwise keep running, keep writing to the log,
+	// and keep the stderr pipe open so that Run never returns. WaitDelay is
+	// the backstop for a child that escapes the group.
+	killGroupOnCancel(cmd)
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {
 		// The last line of stderr is usually the actual error; the lines
 		// before it are usually a stack trace.
@@ -92,7 +98,12 @@ func (h HTTPAppender) Append(ctx context.Context, v Vars) error {
 		if !ok {
 			return fmt.Errorf("header %q is not in the form \"Name: value\"", hd)
 		}
-		req.Header.Set(strings.TrimSpace(name), strings.TrimSpace(value))
+		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
+		if strings.EqualFold(name, "Host") {
+			req.Host = value // Go sends req.Host and ignores a Host header
+			continue
+		}
+		req.Header.Set(name, value)
 	}
 	client := h.Client
 	if client == nil {
@@ -118,8 +129,10 @@ type PhaseStats struct {
 	Succeeded int            `json:"succeeded"`
 	Failed    int            `json:"failed"`
 	Errors    map[string]int `json:"errors,omitempty"`
-	// MaxOverlap is the largest number of appends that were in flight at the
-	// same moment. Below 2, nothing ran concurrently, whatever was asked for.
+	// MaxOverlap is the largest number of successful appends that were in
+	// flight at the same moment. Failed appends are left out: a writer whose
+	// every request is refused exercises nothing. Below 2, no two appends that
+	// reached the log ran concurrently, whatever was asked for.
 	MaxOverlap int           `json:"max_overlap"`
 	Duration   time.Duration `json:"duration_ns"`
 }
@@ -176,8 +189,10 @@ func RunPhase(ctx context.Context, a Appender, run, phase string, writers, count
 				s.end = time.Now()
 				cancel()
 				mu.Lock()
-				spans = append(spans, s)
 				st.Attempted++
+				if err == nil {
+					spans = append(spans, s)
+				}
 				if err != nil {
 					st.Failed++
 					msg := err.Error()
@@ -213,9 +228,15 @@ type Delta struct {
 	// AlreadyDamaged are chains that gained entries but were damaged before
 	// the phase began, so nothing can be concluded about them.
 	AlreadyDamaged []string `json:"already_damaged,omitempty"`
+	// UnreadableAdded is how many more entries could not be parsed than
+	// before: torn or interleaved lines that appeared during the phase.
+	UnreadableAdded int `json:"unreadable_added"`
 	// Verdict is the worst verdict among Caused, or "ok".
 	Verdict string `json:"verdict"`
 }
+
+// Damaged reports whether the phase left damage that it caused.
+func (d Delta) Damaged() bool { return len(d.Caused) > 0 || d.UnreadableAdded > 0 }
 
 var rank = map[string]int{scan.VerdictOK: 0, scan.VerdictReordered: 1, scan.VerdictBroken: 2, scan.VerdictForked: 3}
 
@@ -226,6 +247,10 @@ func Attribute(before, after scan.Report) Delta {
 		prev[c.Chain] = c
 	}
 	d := Delta{RowsAdded: after.Rows - before.Rows, Verdict: scan.VerdictOK}
+	if n := after.Unreadable - before.Unreadable; n > 0 {
+		d.UnreadableAdded = n
+		d.Verdict = scan.VerdictBroken
+	}
 	for _, c := range after.PerChain {
 		p, existed := prev[c.Chain]
 		if existed && p.Rows == c.Rows {
@@ -296,7 +321,7 @@ func phaseProblem(st PhaseStats, d Delta) string {
 	if st.Succeeded == 0 {
 		return fmt.Sprintf("every %s append failed (%s)", st.Phase, firstError(st))
 	}
-	if d.RowsAdded <= 0 {
+	if d.RowsAdded <= 0 && d.UnreadableAdded == 0 {
 		return fmt.Sprintf("%d %s appends succeeded but the log did not grow; "+
 			"check that the scan reads the log the appends write to, or raise --settle if writes are buffered",
 			st.Succeeded, st.Phase)
@@ -339,7 +364,7 @@ func Run(ctx context.Context, a Appender, sc Scanner, cfg Config) (Result, error
 		res.Reason = "the control wrote to a chain that was already damaged before the test; start from a clean log or a fresh chain"
 		return res, nil
 	}
-	if len(res.ControlDelta.Caused) > 0 {
+	if res.ControlDelta.Damaged() {
 		res.Reason = fmt.Sprintf("the log came out %s with a single writer and no overlap, so the concurrent phase "+
 			"was not run: whatever is wrong does not need concurrency, or the scan's fields or order are set wrongly",
 			res.ControlDelta.Verdict)
@@ -358,15 +383,33 @@ func Run(ctx context.Context, a Appender, sc Scanner, cfg Config) (Result, error
 		return res, nil
 	}
 
+	// What one successful append adds to the log, as the control measured it.
+	// Fewer entries than that in the concurrent phase means appends that
+	// reported success left nothing behind. That may be lost or overwritten
+	// entries, or writes still sitting in a buffer; the tool cannot tell which,
+	// so it does not call it a pass.
+	lost := 0
+	if c := res.Control; c.Succeeded > 0 && res.ControlDelta.RowsAdded > 0 {
+		expected := res.Concurrent.Succeeded * res.ControlDelta.RowsAdded / c.Succeeded
+		if got := res.ConcurrentDelta.RowsAdded + res.ConcurrentDelta.UnreadableAdded; got < expected {
+			lost = expected - got
+		}
+	}
+
 	switch {
-	case len(res.ConcurrentDelta.Caused) > 0:
+	case res.ConcurrentDelta.Damaged():
 		res.Outcome = OutcomeFail
 		res.Reason = fmt.Sprintf("the log stayed sound with one writer and came out %s with %d writers "+
 			"(up to %d appends in flight at once)", res.ConcurrentDelta.Verdict, cfg.Writers, res.Concurrent.MaxOverlap)
 	case len(res.ConcurrentDelta.AlreadyDamaged) > 0:
 		res.Reason = "the concurrent phase wrote to a chain that was already damaged before it began"
+	case lost > 0:
+		res.Reason = fmt.Sprintf("%d concurrent appends reported success but only %d entries reached the log, "+
+			"%d fewer than the control's rate predicts; entries were lost or overwritten, or writes are "+
+			"buffered (raise --settle and run again)",
+			res.Concurrent.Succeeded, res.ConcurrentDelta.RowsAdded, lost)
 	case res.Concurrent.MaxOverlap < 2:
-		res.Reason = "no two appends were ever in flight at the same time, so concurrency was not exercised; " +
+		res.Reason = "no two successful appends were ever in flight at the same time, so concurrency was not exercised; " +
 			"raise --writers or --count, or use a slower append"
 	default:
 		res.Outcome = OutcomePass

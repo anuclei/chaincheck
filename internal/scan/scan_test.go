@@ -135,3 +135,27 @@ func TestEmptyInput(t *testing.T) {
 		t.Fatalf("unexpected report for empty input: %+v", rep)
 	}
 }
+
+// A first entry cut off from its predecessor, followed by a separate chain
+// that starts from scratch, is two lines, not one.
+func TestMidChainStartPlusRootIsNotOK(t *testing.T) {
+	rep := Analyze([]Row{r("1", "x1", "gone"), root("2", "a1"), r("3", "b1", "a1")}, none())
+	cr := rep.PerChain[0]
+	if cr.Verdict != VerdictForked || kinds(cr)[KindMultipleRoots] != 2 {
+		t.Fatalf("want forked with two starting points, got %s %+v", cr.Verdict, cr.Findings)
+	}
+	if rep.Clean() {
+		t.Fatal("a spliced log must not be clean")
+	}
+}
+
+func TestUnreadableEntriesMakeTheLogBroken(t *testing.T) {
+	rows := []Row{root("1", "a"), r("2", "b", "a")}
+	rep := Analyze(rows, Options{VerifierCount: -1, Unreadable: []Unreadable{{ID: "line 3", Reason: "not a JSON object"}}})
+	if rep.Clean() || rep.Verdict != VerdictBroken || rep.Unreadable != 1 {
+		t.Fatalf("want broken with one unreadable entry, got %+v", rep)
+	}
+	if len(rep.Global) != 1 || rep.Global[0].Kind != KindUnreadable || rep.Global[0].IDs[0] != "line 3" {
+		t.Fatalf("unexpected findings: %+v", rep.Global)
+	}
+}

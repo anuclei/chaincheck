@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -33,7 +34,9 @@ var (
 	orderRE = regexp.MustCompile(`(?i)^[A-Za-z_][A-Za-z0-9_]*(\s+(asc|desc))?$`)
 )
 
-func (s SQLSpec) validate() error {
+// Validate reports whether the spec names plain identifiers only. Nothing
+// from it is ever sent to a database before this has passed.
+func (s SQLSpec) Validate() error {
 	need := map[string]string{"--table": s.Table, "--hash": s.Hash, "--prev": s.Prev, "--order-by": s.OrderBy}
 	for flag, v := range need {
 		if v == "" {
@@ -124,12 +127,20 @@ func readRows(ctx context.Context, q interface {
 	return out, rs.Err()
 }
 
+// sqliteReadOnlyDSN builds a read-only URI for path. The path is escaped so
+// that a "?" or "#" in a file name cannot end the path early and drop or
+// override mode=ro.
+func sqliteReadOnlyDSN(path string) string {
+	u := url.URL{Scheme: "file", Opaque: (&url.URL{Path: path}).EscapedPath(), RawQuery: "mode=ro"}
+	return u.String()
+}
+
 // ReadSQLite reads from a SQLite file, opened read-only.
 func ReadSQLite(ctx context.Context, path string, s SQLSpec) ([]scan.Row, error) {
-	if err := s.validate(); err != nil {
+	if err := s.Validate(); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(path))
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +151,7 @@ func ReadSQLite(ctx context.Context, path string, s SQLSpec) ([]scan.Row, error)
 // ReadPostgres reads from Postgres inside a read-only transaction, so the
 // whole scan sees one consistent snapshot and cannot write.
 func ReadPostgres(ctx context.Context, dsn string, s SQLSpec) ([]scan.Row, error) {
-	if err := s.validate(); err != nil {
+	if err := s.Validate(); err != nil {
 		return nil, err
 	}
 	db, err := sql.Open("pgx", dsn)

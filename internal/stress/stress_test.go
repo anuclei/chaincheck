@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -158,7 +160,7 @@ func TestRunInconclusiveWhenAppendsNeverOverlap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Outcome != OutcomeInconclusive || !strings.Contains(res.Reason, "no two appends") {
+	if res.Outcome != OutcomeInconclusive || !strings.Contains(res.Reason, "no two successful appends") {
 		t.Fatalf("got %s: %s", res.Outcome, res.Reason)
 	}
 }
@@ -230,11 +232,11 @@ printf '{"hash":"%s","prev_hash":"%s"}\n' "$2" "$prev" >> "$1"
 			return scan.Report{}, err
 		}
 		defer f.Close()
-		rows, err := source.ReadJSONL(f, source.JSONLFields{})
+		rows, bad, err := source.ReadJSONL(f, source.JSONLFields{})
 		if err != nil {
 			return scan.Report{}, err
 		}
-		return scan.Analyze(rows, scan.Options{VerifierCount: -1}), nil
+		return scan.Analyze(rows, scan.Options{VerifierCount: -1, Unreadable: bad}), nil
 	}
 	res, err := Run(context.Background(), a, sc, Config{Run: "t", Writers: 4, Count: 3, ControlCount: 4, PerAppend: 10 * time.Second})
 	if err != nil {
@@ -245,5 +247,117 @@ printf '{"hash":"%s","prev_hash":"%s"}\n' "$2" "$prev" >> "$1"
 	}
 	if res.Outcome != OutcomeFail {
 		t.Fatalf("want fail, got %s: %s", res.Outcome, res.Reason)
+	}
+}
+
+// lossy keeps the chain intact but, under concurrency, drops some appends
+// while still reporting success.
+type lossy struct {
+	memLog
+	n int
+}
+
+func (l *lossy) Append(_ context.Context, v Vars) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	time.Sleep(time.Millisecond)
+	l.n++
+	if v.Phase == "concurrent" && l.n%3 == 0 {
+		return nil // reported as written, never written
+	}
+	l.write(l.head(), v)
+	return nil
+}
+
+func TestRunDoesNotPassWhenSuccessfulAppendsGoMissing(t *testing.T) {
+	l := &lossy{}
+	res, err := Run(context.Background(), l, l.scan, cfg())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != OutcomeInconclusive || !strings.Contains(res.Reason, "fewer than the control") {
+		t.Fatalf("got %s: %s", res.Outcome, res.Reason)
+	}
+}
+
+// onlyWriterZero refuses every writer but one, so nothing overlaps for real.
+type onlyWriterZero struct{ memLog }
+
+func (o *onlyWriterZero) Append(ctx context.Context, v Vars) error {
+	if v.Writer != 0 {
+		time.Sleep(time.Millisecond)
+		return errors.New("refused")
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.write(o.head(), v)
+	return nil
+}
+
+func TestOverlapCountsOnlySuccessfulAppends(t *testing.T) {
+	o := &onlyWriterZero{}
+	res, err := Run(context.Background(), o, o.scan, cfg())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Concurrent.MaxOverlap != 1 {
+		t.Fatalf("failed appends must not count as overlap, got %d", res.Concurrent.MaxOverlap)
+	}
+	if res.Outcome != OutcomeInconclusive || !strings.Contains(res.Reason, "no two successful appends") {
+		t.Fatalf("got %s: %s", res.Outcome, res.Reason)
+	}
+}
+
+func TestAttributeCountsNewUnreadableEntries(t *testing.T) {
+	before := scan.Report{Rows: 5, Unreadable: 1, PerChain: []scan.ChainReport{chain("", 5, scan.VerdictOK)}}
+	after := scan.Report{Rows: 9, Unreadable: 3, PerChain: []scan.ChainReport{chain("", 9, scan.VerdictOK)}}
+	d := Attribute(before, after)
+	if d.UnreadableAdded != 2 || !d.Damaged() || d.Verdict != scan.VerdictBroken {
+		t.Fatalf("got %+v", d)
+	}
+}
+
+// A command that leaves a child running must still be cut off by the timeout.
+func TestExecAppenderTimeoutStopsChildren(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell")
+	}
+	marker := filepath.Join(t.TempDir(), "late")
+	a := ExecAppender{Command: "(sleep 3; echo late > " + marker + ") & wait"}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	err := a.Append(ctx, Vars{})
+	if err == nil {
+		t.Fatal("want an error from a timed-out command")
+	}
+	if took := time.Since(began); took > 2500*time.Millisecond {
+		t.Fatalf("timeout did not bound the append: took %s", took)
+	}
+	time.Sleep(3500 * time.Millisecond)
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("the child kept running after the timeout and wrote its file")
+	}
+}
+
+func TestHTTPAppenderSendsHostHeaderAndFailsOnNon2xx(t *testing.T) {
+	var gotHost, gotCT string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost, gotCT = r.Host, r.Header.Get("Content-Type")
+		if r.URL.Path == "/bad" {
+			w.WriteHeader(500)
+		}
+	}))
+	defer srv.Close()
+	a := HTTPAppender{Method: "POST", URL: srv.URL + "/ok", Headers: []string{"Host: example.test", "content-type: application/json"}}
+	if err := a.Append(context.Background(), Vars{}); err != nil {
+		t.Fatal(err)
+	}
+	if gotHost != "example.test" || gotCT != "application/json" {
+		t.Fatalf("host=%q content-type=%q", gotHost, gotCT)
+	}
+	a.URL = srv.URL + "/bad"
+	if err := a.Append(context.Background(), Vars{}); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("want HTTP 500 error, got %v", err)
 	}
 }
