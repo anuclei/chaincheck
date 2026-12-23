@@ -67,15 +67,17 @@ It also reports:
   role that can read the table.
 - **For `stress --exec`:** a POSIX shell (`sh`), because the command you give
   is run through it. `stress --url` has no such requirement.
-- **Platforms:** developed and tested on macOS. It builds for Linux and
-  Windows, but has not been run there, and `stress --exec` will not work on
-  Windows without a POSIX shell.
+- **Platforms:** developed on macOS; the tests run on macOS and Linux on
+  every push. It builds for Windows, but has not been run there, and
+  `stress --exec` will not work on Windows without a POSIX shell.
 
 ## Install
 
 ```bash
 go install github.com/anuclei/chaincheck@latest
 ```
+
+`chaincheck version` prints the version you have.
 
 ## Use
 
@@ -238,6 +240,13 @@ flags first and performs no append if they cannot work.
 - A log that deliberately stores unchained entries with an empty predecessor
   will show `multiple_roots`. Filter those entries out with a view, or read the
   finding with that in mind.
+
+## Contributing and security
+
+A log that chaincheck judges wrongly is the most useful thing to report; see
+[CONTRIBUTING.md](CONTRIBUTING.md). If you find a way to make `scan` write,
+run something it was not given, or print a connection string, report it
+privately as [SECURITY.md](SECURITY.md) describes.
 
 ## License
 

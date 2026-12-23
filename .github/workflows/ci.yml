@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # 09:00 UTC every Monday: check the dependencies for known vulnerabilities
+    # even when nothing has been pushed.
+    - cron: "0 9 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test ./...
+
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      # Reports only vulnerabilities in code this module really calls.
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

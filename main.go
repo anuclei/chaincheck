@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"unicode"
@@ -21,6 +22,7 @@ const usage = `chaincheck checks whether a hash-chained log is still one chain.
 Usage:
   chaincheck scan   jsonl|sqlite|postgres [file] [flags]
   chaincheck stress jsonl|sqlite|postgres [file] --exec CMD | --url URL [flags]
+  chaincheck version
 
 scan reads a log and reports forks, reordering and broken links.
 stress WRITES to the log through a command or request you supply: first one
@@ -196,7 +198,19 @@ func (t *target) analyze(ctx context.Context, missingOK bool) (scan.Report, erro
 	return scan.Analyze(rows, scan.Options{Genesis: t.genesis, VerifierCount: t.verifierCount, Unreadable: bad, Unhashed: unhashed}), nil
 }
 
+// version reports the module version the binary was built from.
+func version() string {
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "(devel)"
+}
+
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 1 && (args[0] == "version" || args[0] == "--version") {
+		fmt.Fprintln(stdout, "chaincheck", version())
+		return 0
+	}
 	if len(args) < 2 || (args[0] != "scan" && args[0] != "stress") {
 		fmt.Fprint(stderr, usage)
 		return 2
