@@ -117,3 +117,16 @@ func TestOutputEscapesControlCharacters(t *testing.T) {
 		t.Fatalf("raw escape character reached the output: %q", out)
 	}
 }
+
+func TestVersion(t *testing.T) {
+	for _, arg := range []string{"version", "--version"} {
+		code, out, errOut := cli(arg)
+		if code != 0 || !strings.HasPrefix(out, "chaincheck ") || strings.TrimSpace(out) == "chaincheck" || errOut != "" {
+			t.Errorf("%s: exit %d, stdout %q, stderr %q", arg, code, out, errOut)
+		}
+	}
+	// It takes no arguments, and the usage text mentions it.
+	if code, _, errOut := cli("version", "extra"); code != 2 || !strings.Contains(errOut, "chaincheck version") {
+		t.Errorf("version with an argument: exit %d %q", code, errOut)
+	}
+}
