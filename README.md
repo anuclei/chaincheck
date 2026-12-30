@@ -248,6 +248,12 @@ A log that chaincheck judges wrongly is the most useful thing to report; see
 run something it was not given, or print a connection string, report it
 privately as [SECURITY.md](SECURITY.md) describes.
 
+## More from Anuclei
+
+chaincheck has no dataset of its own. Anuclei's datasets and its other
+open-source tools are listed at
+[huggingface.co/anuclei](https://huggingface.co/anuclei).
+
 ## License
 
 MIT
