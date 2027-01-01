@@ -250,8 +250,14 @@ privately as [SECURITY.md](SECURITY.md) describes.
 
 ## More from Anuclei
 
-chaincheck has no dataset of its own. Anuclei's datasets and its other
-open-source tools are listed at
+[anuclei/chain-logs](https://huggingface.co/datasets/anuclei/chain-logs) is
+2,231 hash-chained logs, each labelled with the verdict and findings
+chaincheck v0.1.0 gives it: logs with one named fault applied, logs written
+by real concurrent writers, and small edge cases. Use it to test a verifier
+of your own. Its card also lists five logs where chaincheck's own answer is
+open to question.
+
+Anuclei's other datasets and open-source tools are listed at
 [huggingface.co/anuclei](https://huggingface.co/anuclei).
 
 ## License
